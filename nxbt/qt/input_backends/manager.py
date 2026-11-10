@@ -122,6 +122,20 @@ class InputBackendManager:
                     packets[controller_index] = packet
         return packets
 
+    def apply_rumble(
+        self,
+        controller_index: int,
+        vibration: tuple[float, float, float, float],
+        duration_ms: int = 1000,
+    ) -> bool:
+        provider_id = self._controller_provider_map.get(controller_index)
+        if provider_id is None:
+            return False
+        backend = self._provider_backend_map.get(provider_id)
+        if backend is None:
+            return False
+        return backend.apply_rumble(provider_id, vibration, duration_ms)
+
     def handle_key_press(self, token: str) -> bool:
         if self._keyboard_backend is None:
             return False

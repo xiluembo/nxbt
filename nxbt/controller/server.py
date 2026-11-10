@@ -10,7 +10,25 @@ from .controller import Controller, ControllerTypes
 from ..backend import get_backend
 from .protocol import ControllerProtocol
 from .input import InputParser
+from .rumble import DEFAULT_VIBRATION, RumbleDecoder
 from .utils import format_msg_controller, format_msg_switch
+
+# hid-nintendo JC_INPUT_REPORT_MAX_DELTA. IMU makes every 0x30 unique,
+# so during rumble 0x10 on the same ACL the input report is slot-limited
+# (~16 ms); the latest buttons/sticks ride the next slot. 0x21 ACKs and
+# the idle 132 Hz tick are unchanged.
+_RUMBLE_TX_WINDOW_S = 0.08
+_RUMBLE_INPUT_MIN_DELTA_S = 0.016
+
+
+def decide_input_tx(now, last_0x10_at, last_0x30_at, is_subcommand_reply, tick):
+    """Returns (should_send, in_rumble) for one controller tick."""
+    in_rumble = (now - last_0x10_at) < _RUMBLE_TX_WINDOW_S
+    if is_subcommand_reply or tick >= 132:
+        return True, in_rumble
+    if in_rumble:
+        return (now - last_0x30_at) >= _RUMBLE_INPUT_MIN_DELTA_S, in_rumble
+    return True, in_rumble
 
 
 class ControllerServer:
@@ -39,6 +57,7 @@ class ControllerServer:
                 "finished_macros": [],
                 "errors": None,
                 "direct_input": None,
+                "rumble": DEFAULT_VIBRATION,
             }
 
         self.task_queue = task_queue
@@ -73,9 +92,17 @@ class ControllerServer:
 
         # Initial reconnection overload protection
         self.tick = 1
-        self.cached_msg = ""
         self._stop_requested = False
         self._server_transport = None
+
+        # Stateful HD Rumble decoder; every received output report must be
+        # fed to it since frames may carry differential (delta) samples.
+        self._rumble_decoder = RumbleDecoder()
+        self._pending_vibration = None
+        self._last_published_vibration = DEFAULT_VIBRATION
+        self._last_publish_time = 0.0
+        self._last_0x10_at = 0.0
+        self._last_0x30_at = 0.0
 
     def run(self, reconnect_address=None):
         """Runs the mainloop of the controller server.
@@ -147,13 +174,12 @@ class ControllerServer:
             # Start timing command processing
             timer_start = time.perf_counter()
 
-            # Attempt to get output from Switch
-            try:
-                reply = itr.recv(50)
-                if len(reply) > 40:
-                    self.logger.debug(format_msg_switch(reply))
-            except BlockingIOError:
-                reply = None
+            # Rumble-only (0x10) reports can burst well above 132 Hz.
+            # Decode them for the stateful HD rumble decoder, but never
+            # let the drain steal the input-report deadline: a long
+            # drain before sendall is what queued seconds of stale
+            # 0x30s on the HCI link during extended rumble.
+            reply = self._recv_switch_output(itr)
 
             # Getting any inputs from the task queue
             if self.task_queue:
@@ -179,22 +205,28 @@ class ControllerServer:
             self.protocol.process_commands(reply)
             self.input.set_protocol_input(state=self.state)
 
+            self._publish_rumble_state()
+
             msg = self.protocol.get_report()
 
             if self.logger_level <= logging.DEBUG and reply and len(reply) > 45:
                 self.logger.debug(format_msg_controller(msg))
 
             try:
-                # Cache the last packet to prevent overloading the switch
-                # with packets on the "Change Grip/Order" menu.
-                if msg[3:] != self.cached_msg:
+                now = time.perf_counter()
+                is_subcommand_reply = len(msg) > 1 and msg[1] == 0x21
+                should_send, _ = decide_input_tx(
+                    now,
+                    self._last_0x10_at,
+                    self._last_0x30_at,
+                    is_subcommand_reply,
+                    self.tick,
+                )
+                if should_send:
                     itr.sendall(msg)
-                    self.cached_msg = msg[3:]
-                # Send a blank packet every so often to keep the Switch
-                # from disconnecting from the controller.
-                elif self.tick >= 132:
-                    itr.sendall(msg)
-                    self.tick = 0
+                    self._last_0x30_at = now
+                    if self.tick >= 132:
+                        self.tick = 0
             except BlockingIOError:
                 continue
             except OSError as e:
@@ -219,6 +251,88 @@ class ControllerServer:
 
                 self.logger.debug(f"Tick: {self.tick}, Mean Time: {str(1 / mean_time)}")
 
+    _RUMBLE_DRAIN_BUDGET_S = 0.002
+    _RUMBLE_DRAIN_MAX_PACKETS = 16
+
+    def _recv_switch_output(self, itr):
+        """Receives Switch output, draining 0x10 rumble within a budget."""
+        reply = None
+        deadline = time.perf_counter() + self._RUMBLE_DRAIN_BUDGET_S
+        drained = 0
+        try:
+            while drained < self._RUMBLE_DRAIN_MAX_PACKETS:
+                reply = itr.recv(50)
+                if len(reply) > 40:
+                    self.logger.debug(format_msg_switch(reply))
+                self._decode_rumble_packet(reply)
+                drained += 1
+                if len(reply) < 2 or reply[1] != 0x10:
+                    break
+                if time.perf_counter() >= deadline:
+                    break
+        except BlockingIOError:
+            pass
+        return reply
+
+    def _decode_rumble_packet(self, packet):
+        """Feeds one Switch output report to the stateful rumble decoder."""
+        if (
+            len(packet) >= 11
+            and packet[0] == 0xA2
+            and packet[1] in (0x01, 0x10, 0x11, 0x12)
+        ):
+            if packet[1] == 0x10:
+                self._last_0x10_at = time.perf_counter()
+            frame = bytes(packet[3:11])
+            decoded = self._rumble_decoder.decode(frame)
+            if decoded is not None:
+                self._pending_vibration = decoded
+
+    def _reset_rumble_state(self):
+        self._rumble_decoder.reset()
+        self._pending_vibration = None
+        self._last_published_vibration = DEFAULT_VIBRATION
+        self._last_publish_time = 0.0
+
+    def _publish_rumble_state(self):
+        """Shares the latest decoded vibration value through the state.
+
+        The (potentially expensive, e.g. IPC-backed) state write only
+        happens when the decoded values actually change, keeping the
+        mainloop overhead negligible.
+        """
+
+        # Publish decoder output. The Switch already sends neutral rumble
+        # when system vibration is off; gating on the parsed 0x48 flag
+        # drops real rumble if that flag is missed or left stale.
+        vibration = self._pending_vibration
+        if vibration is None:
+            return
+
+        if vibration == self._last_published_vibration:
+            return
+
+        # Peak hold: single-frame rumble ticks (~15ms) would otherwise be
+        # zeroed before the Qt dispatcher's poll (~16ms effective on
+        # Windows) ever sees them. Amplitude increases publish instantly;
+        # decreases are held back briefly so short bursts stay visible.
+        now = time.perf_counter()
+        new_peak = max(vibration[0], vibration[2])
+        old_peak = max(
+            self._last_published_vibration[0],
+            self._last_published_vibration[2],
+        )
+        if new_peak < old_peak and now - self._last_publish_time < 0.05:
+            return
+
+        self._last_published_vibration = vibration
+        self._last_publish_time = now
+        try:
+            self.state["rumble"] = vibration
+        except Exception:
+            # Never let state sharing issues take down the connection
+            pass
+
     def save_connection(self, error, state=None):
         while self.reconnect_counter < 2:
             if self._stop_requested:
@@ -233,6 +347,7 @@ class ControllerServer:
                     colour_buttons=self.colour_buttons,
                 )
                 self.input.reassign_protocol(self.protocol)
+                self._reset_rumble_state()
                 if self.lock:
                     self.lock.acquire()
                 try:
@@ -305,6 +420,7 @@ class ControllerServer:
             colour_buttons=self.colour_buttons,
         )
         self.input.reassign_protocol(self.protocol)
+        self._reset_rumble_state()
 
         # Since we were forced to attempt a reconnection
         # we need to press the L/SL and R/SR buttons before

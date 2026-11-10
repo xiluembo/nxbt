@@ -28,5 +28,20 @@ class BaseInputBackend(ABC):
     def poll(self) -> dict[str, dict[str, Any]]:
         raise NotImplementedError
 
+    def apply_rumble(
+        self,
+        provider_id: str,
+        vibration: tuple[float, float, float, float],
+        duration_ms: int = 1000,
+    ) -> bool:
+        """Applies rumble on the physical device backing a provider.
+
+        :param vibration: (low_amplitude, low_frequency, high_amplitude,
+            high_frequency) with amplitudes 0.0-1.0 and frequencies in Hz.
+
+        Backends without rumble support keep this default no-op.
+        """
+        return False
+
     def shutdown(self) -> None:
         return

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...controller.rumble import sdl_motors_need_update, vibration_to_sdl
 from ..input_packets import create_input_packet, normalize_axis
 from ..models import InputProvider
 from ..motion import (
@@ -46,7 +48,12 @@ class Sdl3GamepadBackend(BaseInputBackend):
         self._provider_names: dict[str, str] = {}
         self._open_gamepads: dict[str, object] = {}
         self._motion_states: dict[str, _ProviderMotionState] = {}
+        self._hd_rumble_flags: dict[str, bool] = {}
+        self._last_sdl_motors: dict[str, tuple[int, int]] = {}
         self._init_flags = 0
+        # Guards gamepad handles against a concurrent close from the GUI
+        # thread while the rumble dispatcher thread is using them.
+        self._gamepad_lock = threading.Lock()
 
     def list_providers(self) -> list[InputProvider]:
         sdl3 = self._ensure_sdl3()
@@ -111,18 +118,91 @@ class Sdl3GamepadBackend(BaseInputBackend):
 
         self._open_gamepads[provider_id] = gamepad
         self._motion_states[provider_id] = self._configure_motion_state(gamepad)
+        self._hd_rumble_flags[provider_id] = self._has_hd_rumble(gamepad)
         self._claimed_provider_ids.add(provider_id)
 
     def release(self, provider_id: str, controller_index: int) -> None:
         self._claimed_provider_ids.discard(provider_id)
-        gamepad = self._open_gamepads.pop(provider_id, None)
-        self._motion_states.pop(provider_id, None)
-        if gamepad is None or self._sdl3 is None:
-            return
+        with self._gamepad_lock:
+            gamepad = self._open_gamepads.pop(provider_id, None)
+            self._motion_states.pop(provider_id, None)
+            self._hd_rumble_flags.pop(provider_id, None)
+            self._last_sdl_motors.pop(provider_id, None)
+            if gamepad is None or self._sdl3 is None:
+                return
+            try:
+                self._sdl3.SDL_CloseGamepad(gamepad)
+            except Exception:
+                pass
+
+    def apply_rumble(
+        self,
+        provider_id: str,
+        vibration: tuple[float, float, float, float],
+        duration_ms: int = 1000,
+    ) -> bool:
+        """Applies rumble to an open gamepad.
+
+        The vibration value is converted to SDL motor intensities here,
+        where the target gamepad type is known (HD rumble capable targets
+        skip the amplitude curve, matching Yuzu's SDL driver).
+
+        Safe to call from a non-GUI thread: SDL3 rumble functions lock the
+        joystick subsystem internally and, for HIDAPI devices, queue the
+        write on SDL's own rumble thread.
+        """
+        sdl3 = self._sdl3
+        if sdl3 is None or not self._initialized:
+            return False
+        if not hasattr(sdl3, "SDL_RumbleGamepad"):
+            return False
+        low, high = vibration_to_sdl(
+            vibration,
+            hd_rumble=self._hd_rumble_flags.get(provider_id, False),
+        )
+        motors = (low, high)
+        if not sdl_motors_need_update(
+            self._last_sdl_motors.get(provider_id), motors
+        ):
+            return True
+        with self._gamepad_lock:
+            gamepad = self._open_gamepads.get(provider_id)
+        if gamepad is None:
+            return False
+        # Do not hold _gamepad_lock across the HID write: DualSense
+        # rumble over Bluetooth can block for tens of milliseconds and
+        # would stall poll() if the two shared the lock.
         try:
-            self._sdl3.SDL_CloseGamepad(gamepad)
+            result = bool(
+                sdl3.SDL_RumbleGamepad(gamepad, low, high, int(duration_ms))
+            )
         except Exception:
-            pass
+            result = False
+        if result:
+            self._last_sdl_motors[provider_id] = motors
+        return result
+
+    def _has_hd_rumble(self, gamepad) -> bool:
+        """Checks if the gamepad has HD rumble, mirroring Yuzu's HasHDRumble."""
+        sdl3 = self._sdl3
+        if sdl3 is None or not hasattr(sdl3, "SDL_GetGamepadType"):
+            return False
+        try:
+            gamepad_type = sdl3.SDL_GetGamepadType(gamepad)
+        except Exception:
+            return False
+        hd_rumble_types = {
+            getattr(sdl3, name, None)
+            for name in (
+                "SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO",
+                "SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT",
+                "SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT",
+                "SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR",
+                "SDL_GAMEPAD_TYPE_PS5",
+            )
+        }
+        hd_rumble_types.discard(None)
+        return gamepad_type in hd_rumble_types
 
     def poll(self) -> dict[str, dict]:
         sdl3 = self._ensure_sdl3()
@@ -189,6 +269,7 @@ class Sdl3GamepadBackend(BaseInputBackend):
             return None
 
         if not self._initialized:
+            self._set_rumble_hints()
             self._init_flags = self._sdl3.SDL_INIT_GAMEPAD | self._sdl3.SDL_INIT_EVENTS
             if hasattr(self._sdl3, "SDL_INIT_SENSOR"):
                 self._init_flags |= self._sdl3.SDL_INIT_SENSOR
@@ -213,6 +294,26 @@ class Sdl3GamepadBackend(BaseInputBackend):
             self._initialized = True
 
         return self._sdl3
+
+    def _set_rumble_hints(self) -> None:
+        # PS4/PS5 controllers over Bluetooth need enhanced (extended)
+        # reports for rumble. SDL3 replaced the SDL2-era
+        # SDL_JOYSTICK_HIDAPI_PS4_RUMBLE/PS5_RUMBLE hints with
+        # SDL_JOYSTICK_ENHANCED_REPORTS; it must be set before the
+        # controller is opened.
+        sdl3 = self._sdl3
+        if sdl3 is None or not hasattr(sdl3, "SDL_SetHint"):
+            return
+        for hint in ("SDL_JOYSTICK_ENHANCED_REPORTS",):
+            try:
+                sdl3.SDL_SetHint(hint, "1")
+            except TypeError:
+                try:
+                    sdl3.SDL_SetHint(hint.encode(), b"1")
+                except Exception:
+                    pass
+            except Exception:
+                pass
 
     def _configure_local_runtime_path(self) -> None:
         if os.environ.get("SDL_BINARY_PATH"):

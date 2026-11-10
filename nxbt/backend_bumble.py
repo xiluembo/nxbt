@@ -470,6 +470,16 @@ class _BumbleRuntime:
         self.current_session: _BumbleConnectionPair | None = None
         self._startup_done = threading.Event()
         self._running = False
+        # Interrupt TX is latest-wins for 0x30 input reports. During
+        # HD rumble the Switch floods 0x10 on the same ACL link; if we
+        # block on each send_pdu (call/future.result) or enqueue every
+        # 132 Hz snapshot, HCI holds seconds of stale input and the
+        # game replays it after the rumble burst. 0x21 ACKs are still
+        # flushed in order and are not coalesced away.
+        self._intr_send_lock = threading.Lock()
+        self._pending_intr_input: bytes | None = None
+        self._pending_intr_acks: list[bytes] = []
+        self._intr_send_scheduled = False
 
     def _loop_main(self) -> None:
         asyncio.set_event_loop(self.loop)
@@ -720,21 +730,54 @@ class _BumbleRuntime:
         await connection.disconnect()
 
     def send_pdu(self, channel: str, data: bytes) -> None:
+        if self.hid_device is None:
+            raise OSError("Bumble HID device is not initialized")
+
+        if channel == "interrupt":
+            self._schedule_intr_send(data)
+            return
+
         async def sender() -> None:
             if self.hid_device is None:
                 raise OSError("Bumble HID device is not initialized")
-
-            if channel == "interrupt":
-                if self.hid_device.l2cap_intr_channel is None:
-                    raise OSError("Interrupt channel is not connected")
-                self.hid_device.send_pdu_on_intr(data)
-                return
-
             if self.hid_device.l2cap_ctrl_channel is None:
                 raise OSError("Control channel is not connected")
             self.hid_device.send_pdu_on_ctrl(data)
 
         self.call(sender())
+
+    def _schedule_intr_send(self, data: bytes) -> None:
+        is_ack = len(data) > 1 and data[1] == 0x21
+        with self._intr_send_lock:
+            if is_ack:
+                if len(self._pending_intr_acks) < 8:
+                    self._pending_intr_acks.append(data)
+            else:
+                self._pending_intr_input = data
+            if self._intr_send_scheduled:
+                return
+            self._intr_send_scheduled = True
+        self.loop.call_soon_threadsafe(self._flush_intr_sends)
+
+    def _flush_intr_sends(self) -> None:
+        hid = self.hid_device
+        if hid is None or hid.l2cap_intr_channel is None:
+            with self._intr_send_lock:
+                self._pending_intr_acks.clear()
+                self._pending_intr_input = None
+                self._intr_send_scheduled = False
+            return
+        while True:
+            with self._intr_send_lock:
+                if self._pending_intr_acks:
+                    packet = self._pending_intr_acks.pop(0)
+                elif self._pending_intr_input is not None:
+                    packet = self._pending_intr_input
+                    self._pending_intr_input = None
+                else:
+                    self._intr_send_scheduled = False
+                    return
+            hid.send_pdu_on_intr(packet)
 
     def _on_connection(self, connection) -> None:
         peer_address = _address_to_string(connection.peer_address)

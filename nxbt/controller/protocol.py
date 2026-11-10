@@ -110,6 +110,8 @@ class ControllerProtocol:
 
         self.vibration_enabled = False
         self.vibrator_report = random.choice(self.VIBRATOR_BYTES)
+        # Raw rumble bytes (8) from the latest Switch output report
+        self.last_rumble_data = None
 
         # IMU (Six Axis Sensor) State
         self.imu_enabled = False
@@ -134,6 +136,10 @@ class ControllerProtocol:
     def process_commands(self, data):
         # Parsing the Switch's message
         message = SwitchReportParser(data)
+
+        # Keep the latest rumble state sent by the Switch
+        if message.rumble_data is not None:
+            self.last_rumble_data = message.rumble_data
 
         # Responding to the parsed message
         if message.response == SwitchResponses.REQUEST_DEVICE_INFO:
@@ -163,7 +169,7 @@ class ControllerProtocol:
 
         elif message.response == SwitchResponses.ENABLE_VIBRATION:
             self.set_subcommand_reply()
-            self.enable_vibration()
+            self.enable_vibration(message)
 
         elif message.response == SwitchResponses.SET_PLAYER:
             self.set_subcommand_reply()
@@ -335,11 +341,17 @@ class ControllerProtocol:
     def set_standard_imu_data(self):
         if not self.imu_enabled:
             return
+        # IMU occupies bytes 14-49 of report 0x30 only. Report 0x21
+        # uses those same bytes for the subcommand ACK.
+        if len(self.report) < 2 or self.report[1] != 0x30:
+            return
 
         replace_subarray(self.report, 14, 49, replace_arr=copy_default_imu_data())
 
     def set_imu_data(self, imu_data=None):
         if not self.imu_enabled:
+            return
+        if len(self.report) < 2 or self.report[1] != 0x30:
             return
 
         normalized = normalize_imu_data(imu_data)
@@ -527,15 +539,20 @@ class ControllerProtocol:
         # Subcommand reply
         self.report[15] = 0x04
 
-    def enable_vibration(self):
-        # ACK Reply
-        self.report[14] = 0x82
+    def enable_vibration(self, message):
+        # ACK Reply. Must be a plain ACK (0x80): the 0x48 reply carries no
+        # data, and a data-type ACK makes the console flag vibration setup
+        # as failed and stop sending game rumble to the controller.
+        self.report[14] = 0x80
 
         # Subcommand reply
         self.report[15] = 0x48
 
-        # Set class property
-        self.vibration_enabled = True
+        # Subcommand 0x48: 0x00 disables, any other value enables.
+        if len(message.subcommand) > 1:
+            self.vibration_enabled = message.subcommand[1] != 0x00
+        else:
+            self.vibration_enabled = True
 
     def set_player_lights(self, message):
         # ACK byte
@@ -590,13 +607,15 @@ class SwitchReportParser:
     }
 
     def __init__(self, data, data_length=50):
+        # Rumble bytes present in OUTPUT 0x01 and 0x10 reports
+        self.rumble_data = None
+
         # Non-data check
         if not data:
             self.response = SwitchResponses.NO_DATA
             return
 
-        # Report length check
-        if len(data) < data_length:
+        if len(data) < 2:
             self.response = SwitchResponses.TOO_SHORT
             return
 
@@ -605,10 +624,34 @@ class SwitchReportParser:
             self.response = SwitchResponses.MALFORMED
             return
 
-        # Splitting data
-        self.payload = data[:11]
-        self.subcommand = data[11:]
-        self.subcommand_id = self.subcommand[0]
+        # OUTPUT 0x10 is a short rumble-only report (~11 bytes, no
+        # subcommand). It must be handled before the full-length check
+        # below, which would otherwise reject it as too short.
+        if data[1] == 0x10:
+            if len(data) >= 11:
+                self.rumble_data = bytes(data[3:11])
+            self.response = SwitchResponses.NO_DATA
+            return
+
+        # OUTPUT 0x01/0x11/0x12 carry rumble + a subcommand. The HID
+        # payload is 48 bytes (49 with the 0xA2 header); do not require
+        # a 50-byte padded size.
+        if data[1] in (0x01, 0x11, 0x12):
+            if len(data) >= 11:
+                self.rumble_data = bytes(data[3:11])
+            if len(data) < 12:
+                self.response = SwitchResponses.TOO_SHORT
+                return
+            self.payload = data[:11]
+            self.subcommand = data[11:]
+            self.subcommand_id = self.subcommand[0]
+        elif len(data) < data_length:
+            self.response = SwitchResponses.TOO_SHORT
+            return
+        else:
+            self.payload = data[:11]
+            self.subcommand = data[11:]
+            self.subcommand_id = self.subcommand[0]
 
         # Parsing the subcommand
         if self.subcommand[0] in self.SUBCOMMANDS.keys():

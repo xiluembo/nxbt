@@ -182,6 +182,35 @@ class ControllerManager:
         if session is not None:
             session.assigned_provider_id = provider_id
 
+    def read_rumble(
+        self, controller_index: int
+    ) -> tuple[float, float, float, float] | None:
+        """Reads the latest decoded vibration value for a controller.
+
+        Returns (low_amplitude, low_frequency, high_amplitude,
+        high_frequency) or None when unavailable.
+
+        Called from the rumble dispatcher thread; with the process backend
+        this is an IPC read and must stay off the GUI thread.
+        """
+        if self.nx is None:
+            return None
+        try:
+            state = self.nx.state.get(controller_index)
+            if state is None:
+                return None
+            rumble = state.get("rumble")
+        except Exception:
+            return None
+        if not rumble or len(rumble) < 4:
+            return None
+        return (
+            float(rumble[0]),
+            float(rumble[1]),
+            float(rumble[2]),
+            float(rumble[3]),
+        )
+
     def iter_session_indices(self) -> Iterable[int]:
         return self._sessions.keys()
 

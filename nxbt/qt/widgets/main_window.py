@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
 from ..controller_manager import ControllerManager
 from ..input_backends.manager import InputBackendManager
 from ..input_packets import clone_packet, packets_equal
+from ..rumble import RumbleDispatcher
 from .create_controller_dialog import CreateControllerDialog
 from .session_card import SessionCard
 
@@ -44,11 +45,15 @@ class MainWindow(QMainWindow):
         self.input_manager = input_manager
         self._session_cards: dict[int, SessionCard] = {}
         self._last_packets: dict[int, dict] = {}
+        # Rumble runs on its own thread so it never competes with the
+        # GUI-thread input dispatch timer.
+        self.rumble_dispatcher = RumbleDispatcher(controller_manager, input_manager)
 
         self.setWindowTitle("NXBT Desktop")
         self.resize(1400, 960)
         self._build_ui()
         self._build_timers()
+        self.rumble_dispatcher.start()
         QApplication.instance().installEventFilter(self)
         self._refresh_provider_choices()
         self._refresh_sessions()
@@ -58,6 +63,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().removeEventFilter(self)
         for timer in (self.input_timer, self.state_timer, self.provider_timer):
             timer.stop()
+        self.rumble_dispatcher.stop()
         self.input_manager.shutdown()
         self.controller_manager.shutdown()
         super().closeEvent(event)
@@ -253,6 +259,7 @@ class MainWindow(QMainWindow):
                 card.setParent(None)
                 card.deleteLater()
                 self._last_packets.pop(controller_index, None)
+                self.rumble_dispatcher.forget_controller(controller_index)
                 self._relayout_session_cards()
 
         for session in sessions:
@@ -340,6 +347,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Unable to Remove Controller", str(exc))
         self._last_packets.pop(controller_index, None)
+        self.rumble_dispatcher.forget_controller(controller_index)
         self.controller_manager.refresh_available_adapters()
         self._refresh_provider_choices()
         self._refresh_sessions()

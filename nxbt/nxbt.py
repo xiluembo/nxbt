@@ -11,6 +11,7 @@ from threading import Lock as ThreadLock, Thread
 
 from .controller import ControllerTypes
 from .controller.imu import copy_default_imu_data
+from .controller.rumble import DEFAULT_VIBRATION
 from .controller.server import ControllerServer, run_controller_server
 from .backend import get_backend, resolve_backend_name
 from .logging import create_logger
@@ -840,6 +841,7 @@ class _ControllerManager:
                 "finished_macros": [],
                 "errors": False,
                 "direct_input": json.loads(json.dumps(DIRECT_INPUT_PACKET)),
+                "rumble": DEFAULT_VIBRATION,
                 "colour_body": colour_body,
                 "colour_buttons": colour_buttons,
                 "type": str(controller_type),
@@ -855,6 +857,7 @@ class _ControllerManager:
             controller_state["direct_input"] = json.loads(
                 json.dumps(DIRECT_INPUT_PACKET)
             )
+            controller_state["rumble"] = DEFAULT_VIBRATION
             controller_state["colour_body"] = colour_body
             controller_state["colour_buttons"] = colour_buttons
             controller_state["type"] = str(controller_type)

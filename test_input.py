@@ -77,6 +77,7 @@ class ControllerProtocolImuTests(unittest.TestCase):
         protocol = ControllerProtocol(ControllerTypes.PRO_CONTROLLER, "00:11:22:33:44:55")
         protocol.imu_enabled = True
         protocol.set_empty_report()
+        protocol.report[1] = 0x30
 
         protocol.set_imu_data()
 
@@ -86,6 +87,7 @@ class ControllerProtocolImuTests(unittest.TestCase):
         protocol = ControllerProtocol(ControllerTypes.PRO_CONTROLLER, "00:11:22:33:44:55")
         protocol.imu_enabled = True
         protocol.set_empty_report()
+        protocol.report[1] = 0x30
         custom_imu = list(range(36))
 
         protocol.set_imu_data(custom_imu)
