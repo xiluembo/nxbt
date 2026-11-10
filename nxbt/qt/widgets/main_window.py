@@ -140,7 +140,7 @@ class MainWindow(QMainWindow):
                 background: #647f96;
                 color: #d9dada;
             }
-            QGroupBox, #sessionCard {
+            QGroupBox, #sessionCard, #keymapGroup {
                 background: #2c3544;
                 border: 1px solid #3a4759;
                 border-radius: 8px;

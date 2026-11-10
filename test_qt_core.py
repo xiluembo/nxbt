@@ -427,6 +427,7 @@ class SessionCardTests(unittest.TestCase):
         )
         card = SessionCard(session)
         self.addCleanup(card.deleteLater)
+        card.show()
 
         card.set_provider_choices(
             [
@@ -443,6 +444,72 @@ class SessionCardTests(unittest.TestCase):
         )
 
         self.assertEqual(card.motion_label.text(), "Motion Sensor: SDL3")
+        self.assertFalse(card.keymap_group.isVisible())
+
+    def test_session_card_shows_keyboard_legend_when_keyboard_is_selected(self):
+        session = SessionRecord(
+            controller_index=0,
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+        )
+        card = SessionCard(session)
+        self.addCleanup(card.deleteLater)
+        card.show()
+
+        self.assertFalse(card.keymap_group.isVisible())
+        card.set_provider_choices(
+            [
+                InputProvider(
+                    "keyboard",
+                    "keyboard",
+                    "Keyboard",
+                    profile_label="Keyboard",
+                    details="Detected input type: Keyboard.",
+                )
+            ],
+            "keyboard",
+        )
+
+        self.assertTrue(card.keymap_group.isVisible())
+        shown = {key.text(): value.text() for key, value in card.keymap_entries}
+        self.assertEqual(shown["W"], "Left Stick Up")
+        self.assertEqual(shown["L"], "A")
+        self.assertEqual(shown["↑"], "Right Stick Up")
+        self.assertEqual(shown["T"], "Left Stick Press")
+        self.assertEqual(len(shown), len(KeyboardInputBackend.KEYMAP))
+        self.assertFalse(card.keymap_content.isVisible())
+
+    def test_keyboard_legend_expands_and_collapses(self):
+        session = SessionRecord(
+            controller_index=0,
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+        )
+        card = SessionCard(session)
+        self.addCleanup(card.deleteLater)
+        card.show()
+        provider = InputProvider(
+            "keyboard",
+            "keyboard",
+            "Keyboard",
+            profile_label="Keyboard",
+        )
+        card.set_provider_choices([provider], "keyboard")
+
+        self.assertFalse(card.keymap_content.isVisible())
+        card.keymap_toggle.click()
+        self.assertTrue(card.keymap_toggle.isChecked())
+        self.assertTrue(card.keymap_content.isVisible())
+
+        card.set_provider_choices([provider], "keyboard")
+        self.assertTrue(card.keymap_content.isVisible())
+
+        card.keymap_toggle.click()
+        self.assertFalse(card.keymap_content.isVisible())
 
 
 class InputBackendManagerTests(unittest.TestCase):
@@ -466,6 +533,31 @@ class InputBackendManagerTests(unittest.TestCase):
         self.assertEqual(packet["L_STICK"]["X_VALUE"], 0)
         self.assertEqual(packet["L_STICK"]["Y_VALUE"], 0)
         self.assertFalse(packet["L_STICK"]["PRESSED"])
+
+    def test_keyboard_legend_lists_every_mapped_key(self):
+        legend = dict(KeyboardInputBackend.legend())
+
+        self.assertEqual(len(legend), len(KeyboardInputBackend.KEYMAP))
+        self.assertEqual(legend["W"], "Left Stick Up")
+        self.assertEqual(legend["D"], "Left Stick Right")
+        self.assertEqual(legend["↑"], "Right Stick Up")
+        self.assertEqual(legend["→"], "Right Stick Right")
+        self.assertEqual(legend["T"], "Left Stick Press")
+        self.assertEqual(legend["Y"], "Right Stick Press")
+        self.assertEqual(legend["G"], "D-Pad Up")
+        self.assertEqual(legend["B"], "D-Pad Down")
+        self.assertEqual(legend["["], "Capture")
+        self.assertEqual(legend["]"], "Home")
+        self.assertEqual(legend["6"], "Plus")
+        self.assertEqual(legend["7"], "Minus")
+        self.assertEqual(legend["L"], "A")
+        self.assertEqual(legend["K"], "B")
+        self.assertEqual(legend["I"], "X")
+        self.assertEqual(legend["J"], "Y")
+        self.assertEqual(legend["1"], "L")
+        self.assertEqual(legend["2"], "ZL")
+        self.assertEqual(legend["8"], "ZR")
+        self.assertEqual(legend["9"], "R")
 
     def test_manager_enforces_unique_provider_assignment(self):
         manager = InputBackendManager(backends=[KeyboardInputBackend(), FakeProviderBackend()])

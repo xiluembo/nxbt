@@ -10,10 +10,12 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from ..input_backends.keyboard import KEYBOARD_PROVIDER_ID, KeyboardInputBackend
 from ..models import SessionRecord
 from .controller_preview import ControllerPreviewWidget
 
@@ -95,6 +97,10 @@ class SessionCard(QWidget):
         info_layout.addWidget(self.input_combo, 2, 1)
         info_layout.addWidget(self.provider_note, 3, 0, 1, 2)
         controls_layout.addWidget(info_group)
+
+        self.keymap_group = self._build_keymap_group()
+        self.keymap_group.setVisible(False)
+        controls_layout.addWidget(self.keymap_group)
 
         macro_group = QGroupBox("Macros", self)
         macro_layout = QVBoxLayout(macro_group)
@@ -195,6 +201,74 @@ class SessionCard(QWidget):
                     "This input provider is reserved for this controller."
                 )
                 self._set_motion_status("Motion Sensor: Default IMU", False)
+        self.keymap_group.setVisible(assigned_provider_id == KEYBOARD_PROVIDER_ID)
+
+    def _build_keymap_group(self) -> QWidget:
+        group = QWidget(self)
+        group.setObjectName("keymapGroup")
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        self.keymap_toggle = QToolButton(group)
+        self.keymap_toggle.setText("Key Mapping")
+        self.keymap_toggle.setCheckable(True)
+        self.keymap_toggle.setChecked(False)
+        self.keymap_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.keymap_toggle.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.keymap_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.keymap_toggle.setAutoRaise(True)
+        self.keymap_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.keymap_toggle.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        toggle_font = self.keymap_toggle.font()
+        toggle_font.setBold(True)
+        self.keymap_toggle.setFont(toggle_font)
+        self.keymap_toggle.toggled.connect(self._set_keymap_expanded)
+
+        self.keymap_content = QWidget(group)
+        content_layout = QGridLayout(self.keymap_content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setHorizontalSpacing(12)
+        content_layout.setVerticalSpacing(2)
+        self.keymap_entries = []
+        for column_index, rows in enumerate(KeyboardInputBackend.legend_columns()):
+            key_column = column_index * 2
+            input_column = key_column + 1
+            key_header = QLabel("Key", self.keymap_content)
+            input_header = QLabel("Input", self.keymap_content)
+            key_header.setStyleSheet("font-weight: 600;")
+            input_header.setStyleSheet("font-weight: 600;")
+            content_layout.addWidget(key_header, 0, key_column)
+            content_layout.addWidget(input_header, 0, input_column)
+            for row_index, (key_text, input_text) in enumerate(rows, start=1):
+                key_label = QLabel(key_text, self.keymap_content)
+                input_label = QLabel(input_text, self.keymap_content)
+                key_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                )
+                input_label.setTextInteractionFlags(
+                    Qt.TextInteractionFlag.TextSelectableByMouse
+                )
+                content_layout.addWidget(key_label, row_index, key_column)
+                content_layout.addWidget(input_label, row_index, input_column)
+                self.keymap_entries.append((key_label, input_label))
+            content_layout.setColumnStretch(input_column, 1)
+        self.keymap_content.setVisible(False)
+
+        layout.addWidget(self.keymap_toggle)
+        layout.addWidget(self.keymap_content)
+        return group
+
+    def _set_keymap_expanded(self, expanded: bool) -> None:
+        self.keymap_toggle.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.keymap_content.setVisible(expanded)
 
     def _set_motion_status(self, status: str, active: bool) -> None:
         color = "#84c97c" if active else "#9aa5b1"

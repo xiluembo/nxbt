@@ -38,6 +38,73 @@ class KeyboardInputBackend(BaseInputBackend):
         "8": {"type": "button", "button": "ZR"},
         "9": {"type": "button", "button": "R"},
     }
+    KEY_LABELS = {
+        "UP": "↑",
+        "DOWN": "↓",
+        "LEFT": "←",
+        "RIGHT": "→",
+    }
+    INPUT_LABELS = {
+        "LS_UP": "Left Stick Up",
+        "LS_LEFT": "Left Stick Left",
+        "LS_DOWN": "Left Stick Down",
+        "LS_RIGHT": "Left Stick Right",
+        "RS_UP": "Right Stick Up",
+        "RS_LEFT": "Right Stick Left",
+        "RS_DOWN": "Right Stick Down",
+        "RS_RIGHT": "Right Stick Right",
+        "L_STICK_PRESS": "Left Stick Press",
+        "R_STICK_PRESS": "Right Stick Press",
+        "DPAD_UP": "D-Pad Up",
+        "DPAD_LEFT": "D-Pad Left",
+        "DPAD_RIGHT": "D-Pad Right",
+        "DPAD_DOWN": "D-Pad Down",
+        "CAPTURE": "Capture",
+        "HOME": "Home",
+        "PLUS": "Plus",
+        "MINUS": "Minus",
+        "A": "A",
+        "B": "B",
+        "X": "X",
+        "Y": "Y",
+        "L": "L",
+        "ZL": "ZL",
+        "ZR": "ZR",
+        "R": "R",
+    }
+
+    @classmethod
+    def legend_columns(cls) -> list[list[tuple[str, str]]]:
+        movement = []
+        buttons = []
+        for token, mapping in cls.KEYMAP.items():
+            row = (cls._key_label(token), cls._input_label(mapping))
+            if mapping["type"] == "button" and not mapping["button"].startswith("DPAD_"):
+                buttons.append(row)
+            else:
+                movement.append(row)
+        return [movement, buttons]
+
+    @classmethod
+    def legend(cls) -> list[tuple[str, str]]:
+        rows = []
+        for column in cls.legend_columns():
+            rows.extend(column)
+        return rows
+
+    @classmethod
+    def _key_label(cls, token: str) -> str:
+        return cls.KEY_LABELS.get(token, token)
+
+    @classmethod
+    def _input_label(cls, mapping: dict) -> str:
+        if mapping["type"] == "button":
+            target = mapping["button"]
+        elif mapping["type"] == "stick_press":
+            target = f"{mapping['stick']}_PRESS"
+        else:
+            target = mapping["flag"]
+        return cls.INPUT_LABELS.get(target, target)
 
     def __init__(self):
         super().__init__()
