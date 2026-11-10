@@ -1,7 +1,13 @@
+import json
 import unittest
 
 from nxbt.controller.imu import copy_default_imu_data
-from nxbt.controller.input import DIRECT_INPUT_IDLE_PACKET, InputParser
+from nxbt.controller.input import (
+    DIRECT_INPUT_IDLE_PACKET,
+    InputParser,
+    macro_commands_to_packet,
+    packet_has_control_input,
+)
 from nxbt.controller.protocol import ControllerProtocol
 from nxbt.controller.controller import ControllerTypes
 
@@ -70,6 +76,45 @@ class InputParserTests(unittest.TestCase):
         parser.parse_controller_input(controller_input)
 
         self.assertEqual(protocol.imu_data, custom_imu)
+
+    def test_macro_commands_to_packet_maps_buttons_and_sticks(self):
+        packet = macro_commands_to_packet(
+            ["A", "L_STICK_PRESS", "L_STICK@-100+050", "R_STICK@+025-010", "0.2s"]
+        )
+
+        self.assertTrue(packet["A"])
+        self.assertFalse(packet["B"])
+        self.assertTrue(packet["L_STICK"]["PRESSED"])
+        self.assertEqual(packet["L_STICK"]["X_VALUE"], -100)
+        self.assertEqual(packet["L_STICK"]["Y_VALUE"], 50)
+        self.assertEqual(packet["R_STICK"]["X_VALUE"], 25)
+        self.assertEqual(packet["R_STICK"]["Y_VALUE"], -10)
+        self.assertIsNone(macro_commands_to_packet(["0.2s"]))
+        centered = macro_commands_to_packet(["L_STICK@+000+000", "0.1s"])
+        self.assertFalse(packet_has_control_input(centered))
+
+    def test_set_protocol_input_publishes_macro_preview(self):
+        parser = InputParser(_FakeProtocol())
+        state = {"finished_macros": []}
+        parser.controller_input = json.loads(json.dumps(DIRECT_INPUT_IDLE_PACKET))
+        parser.buffer_macro("A 1s\n", "macro-1")
+
+        parser.set_protocol_input(state)
+
+        preview = json.loads(state["macro_input"])
+        self.assertTrue(preview["A"])
+        self.assertFalse(preview["B"])
+
+        held = json.loads(json.dumps(DIRECT_INPUT_IDLE_PACKET))
+        held["B"] = True
+        parser.controller_input = held
+        parser.set_protocol_input(state)
+        self.assertTrue(json.loads(state["macro_input"])["A"])
+
+        parser.stop_macro("macro-1", state)
+        parser.controller_input = json.loads(json.dumps(DIRECT_INPUT_IDLE_PACKET))
+        parser.set_protocol_input(state)
+        self.assertIsNone(state["macro_input"])
 
 
 class ControllerProtocolImuTests(unittest.TestCase):

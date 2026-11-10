@@ -34,3 +34,4 @@ class SessionRecord:
     current_macro_id: str | None = None
     finished_macros: list[str] = field(default_factory=list)
     last_input_packet: dict[str, Any] = field(default_factory=create_input_packet)
+    macro_input_packet: dict[str, Any] | None = None

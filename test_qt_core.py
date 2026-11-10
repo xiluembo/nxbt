@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from pathlib import Path
@@ -390,6 +391,35 @@ class ControllerManagerTests(unittest.TestCase):
             ],
         )
 
+    def test_refresh_sessions_copies_macro_preview_while_macro_runs(self):
+        nx = FakeNxbt()
+        manager = ControllerManager(nx=nx)
+        session = manager.create_session(
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+        )
+        manager.run_macro(session.controller_index, "A 1s")
+        nx._state[session.controller_index]["macro_input"] = json.dumps(
+            {"A": True, "B": False}
+        )
+
+        manager.refresh_sessions()
+
+        preview = manager.get_session(session.controller_index).macro_input_packet
+        self.assertEqual(preview["A"], True)
+        self.assertEqual(
+            manager.read_macro_input(session.controller_index)["A"],
+            True,
+        )
+
+        manager.stop_macro(session.controller_index)
+        manager.refresh_sessions()
+        self.assertIsNone(
+            manager.get_session(session.controller_index).macro_input_packet
+        )
+
 
 @unittest.skipIf(
     QApplication is None or CreateControllerDialog is None,
@@ -565,6 +595,37 @@ class SessionCardTests(unittest.TestCase):
         session.current_macro_id = None
         card.update_session(session)
         self.assertFalse(card.stop_macro_button.isEnabled())
+
+    def test_live_preview_shows_macro_until_direct_input_overrides_it(self):
+        from nxbt.qt.input_packets import create_input_packet
+
+        session = SessionRecord(
+            controller_index=0,
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+            state="connected",
+            current_macro_id="macro-1",
+        )
+        macro_packet = create_input_packet()
+        macro_packet["A"] = True
+        macro_packet["L_STICK"]["X_VALUE"] = -100
+        session.macro_input_packet = macro_packet
+        card = SessionCard(session)
+        self.addCleanup(card.deleteLater)
+
+        self.assertTrue(card.preview._packet["A"])
+        self.assertEqual(card.preview._packet["L_STICK"]["X_VALUE"], -100)
+
+        direct_packet = create_input_packet()
+        direct_packet["B"] = True
+        session.last_input_packet = direct_packet
+        card.update_session(session)
+
+        self.assertTrue(card.preview._packet["B"])
+        self.assertFalse(card.preview._packet["A"])
+        self.assertEqual(card.preview._packet["L_STICK"]["X_VALUE"], 0)
 
 
 class InputBackendManagerTests(unittest.TestCase):

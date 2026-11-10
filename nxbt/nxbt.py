@@ -772,6 +772,9 @@ class Nxbt:
                     "direct_input":
                         A dictionary that represents all inputs
                         being directly input into the controller.
+                    "macro_input":
+                        JSON for the macro step currently being sent,
+                        or None when no macro controls are held.
                 }
         }
 

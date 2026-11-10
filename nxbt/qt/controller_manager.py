@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Iterable
+import json
+from typing import Any, Iterable
 
 from ..backend import get_backend
 from ..backend_base import BackendUnavailableError
@@ -183,6 +184,12 @@ class ControllerManager:
                 and session.current_macro_id in session.finished_macros
             ):
                 session.current_macro_id = None
+            if session.current_macro_id:
+                session.macro_input_packet = decode_macro_input(
+                    controller_state.get("macro_input")
+                )
+            else:
+                session.macro_input_packet = None
         return self.list_sessions()
 
     def update_provider_assignment(
@@ -191,6 +198,22 @@ class ControllerManager:
         session = self._sessions.get(controller_index)
         if session is not None:
             session.assigned_provider_id = provider_id
+
+    def read_macro_input(self, controller_index: int) -> dict[str, Any] | None:
+        """Returns the input packet of the macro step currently being sent.
+
+        The controller process publishes this as JSON. Called from the GUI
+        thread only while a macro is running.
+        """
+        if self.nx is None:
+            return None
+        try:
+            state = self.nx.state.get(controller_index)
+            if not state:
+                return None
+            return decode_macro_input(state.get("macro_input"))
+        except Exception:
+            return None
 
     def read_rumble(
         self, controller_index: int
@@ -258,3 +281,15 @@ class ControllerManager:
             )
             raise BackendUnavailableError(message)
         return self.nx
+
+
+def decode_macro_input(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        packet = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(packet, dict):
+        return None
+    return packet

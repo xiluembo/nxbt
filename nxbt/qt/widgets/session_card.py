@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ...controller.input import packet_is_idle
 from ..input_backends.keyboard import KEYBOARD_PROVIDER_ID, KeyboardInputBackend
 from ..models import SessionRecord
 from .controller_preview import ControllerPreviewWidget
@@ -160,7 +161,7 @@ class SessionCard(QWidget):
         else:
             self.connection_label.setText(f"Reconnect to {session.reconnect_target}")
         self.preview.set_colors(session.body_color, session.button_color)
-        self.preview.set_packet(session.last_input_packet)
+        self.preview.set_packet(self.preview_packet(session))
         connected = session.state == "connected"
         macro_running = bool(session.current_macro_id)
         self.run_macro_button.setEnabled(connected)
@@ -171,6 +172,13 @@ class SessionCard(QWidget):
             self.macro_status.setText("A macro is currently running.")
         else:
             self.macro_status.setText("Direct input overrides macros while active.")
+
+    def preview_packet(self, session: SessionRecord) -> dict:
+        """Direct button and stick input wins. Otherwise show the macro step."""
+        macro_packet = session.macro_input_packet
+        if macro_packet and packet_is_idle(session.last_input_packet):
+            return macro_packet
+        return session.last_input_packet
 
     def set_provider_choices(self, providers, assigned_provider_id):
         provider_map = {provider.provider_id: provider for provider in providers}

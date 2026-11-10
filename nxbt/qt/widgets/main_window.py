@@ -31,6 +31,7 @@ from .session_card import SessionCard
 
 class MainWindow(QMainWindow):
     INPUT_POLL_INTERVAL_MS = 4
+    MACRO_PREVIEW_INTERVAL_MS = 33
     STATE_REFRESH_INTERVAL_MS = 200
     PROVIDER_REFRESH_INTERVAL_MS = 3000
 
@@ -61,7 +62,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         QApplication.instance().removeEventFilter(self)
-        for timer in (self.input_timer, self.state_timer, self.provider_timer):
+        for timer in (
+            self.input_timer,
+            self.macro_preview_timer,
+            self.state_timer,
+            self.provider_timer,
+        ):
             timer.stop()
         self.rumble_dispatcher.stop()
         self.input_manager.shutdown()
@@ -184,6 +190,11 @@ class MainWindow(QMainWindow):
         self.input_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.input_timer.timeout.connect(self._dispatch_input_packets)
         self.input_timer.start(self.INPUT_POLL_INTERVAL_MS)
+
+        self.macro_preview_timer = QTimer(self)
+        self.macro_preview_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.macro_preview_timer.timeout.connect(self._refresh_macro_previews)
+        self.macro_preview_timer.start(self.MACRO_PREVIEW_INTERVAL_MS)
 
         self.state_timer = QTimer(self)
         self.state_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -311,7 +322,22 @@ class MainWindow(QMainWindow):
             self._last_packets[controller_index] = clone_packet(packet)
             card = self._session_cards.get(controller_index)
             if card is not None:
-                card.preview.set_packet(packet)
+                card.preview.set_packet(card.preview_packet(session))
+
+    def _refresh_macro_previews(self) -> None:
+        for controller_index, card in list(self._session_cards.items()):
+            session = self.controller_manager.get_session(controller_index)
+            if session is None:
+                continue
+            if session.current_macro_id is None and session.macro_input_packet is None:
+                continue
+            if session.current_macro_id:
+                session.macro_input_packet = self.controller_manager.read_macro_input(
+                    controller_index
+                )
+            else:
+                session.macro_input_packet = None
+            card.preview.set_packet(card.preview_packet(session))
 
     def _assign_provider(self, controller_index: int, provider_id: str | None) -> None:
         try:

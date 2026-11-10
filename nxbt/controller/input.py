@@ -1,5 +1,5 @@
 from time import perf_counter
-from json import dumps
+from json import dumps, loads as json_loads
 
 from .imu import copy_default_imu_data, normalize_imu_data
 
@@ -104,6 +104,10 @@ class InputParser:
         # that would close the "Change Grip/Order" menu
         self.exited_grip_order_menu = False
 
+        # Last macro preview published into controller state. Kept so a
+        # held step is not written into shared state on every input tick.
+        self._macro_preview_signature = False
+
     def buffer_macro(self, macro, macro_id):
         # Doesn't have any info
         if len(macro) < 4:
@@ -174,12 +178,16 @@ class InputParser:
             return False
 
     def set_protocol_input(self, state=None):
-        # Act on direct input if we're not getting idle packets
+        # Act on direct input if we're not getting idle packets.
+        # Direct input pauses the macro, so the preview of the paused
+        # step is left in place for when the override releases.
         if dumps(self.controller_input) != dumps(DIRECT_INPUT_IDLE_PACKET):
             self.parse_controller_input(self.controller_input)
             self.controller_input = None
+            return
 
-        elif self.macro_buffer or self.current_macro or self.current_macro_commands:
+        shown_commands = None
+        if self.macro_buffer or self.current_macro or self.current_macro_commands:
             # Check if we can start on a new macro.
             if not self.current_macro and self.macro_buffer:
                 # Preprocess command lines of current macro
@@ -199,6 +207,7 @@ class InputParser:
                 self.macro_timer_length = float(timer_length)
                 self.macro_timer_start = perf_counter()
 
+            shown_commands = self.current_macro_commands
             self.set_macro_input(self.current_macro_commands)
 
             # Check if we're done inputting the current command
@@ -210,6 +219,8 @@ class InputParser:
                     finished = state["finished_macros"]
                     finished.append(self.current_macro_id)
                     state["finished_macros"] = finished
+
+        self._publish_macro_preview(state, shown_commands)
 
     def parse_controller_input(self, controller_input):
         # Check for input validity
@@ -501,3 +512,107 @@ class InputParser:
 
     def reassign_protocol(self, protocol):
         self.protocol = protocol
+
+    def _publish_macro_preview(self, state, commands):
+        if state is None:
+            return
+
+        packet = macro_commands_to_packet(commands)
+        if packet is not None and not packet_has_control_input(packet):
+            packet = None
+        encoded = None if packet is None else dumps(packet, sort_keys=True)
+        if encoded == self._macro_preview_signature:
+            return
+        self._macro_preview_signature = encoded
+        state["macro_input"] = encoded
+
+
+_CONTROL_BUTTONS = (
+    "Y",
+    "X",
+    "B",
+    "A",
+    "JCL_SR",
+    "JCL_SL",
+    "R",
+    "ZR",
+    "MINUS",
+    "PLUS",
+    "HOME",
+    "CAPTURE",
+    "DPAD_DOWN",
+    "DPAD_UP",
+    "DPAD_RIGHT",
+    "DPAD_LEFT",
+    "JCR_SR",
+    "JCR_SL",
+    "L",
+    "ZL",
+)
+
+
+def packet_is_idle(packet) -> bool:
+    """True when a packet matches the idle direct-input state.
+
+    Any difference, including IMU, is what pauses a running macro.
+    """
+    if not packet:
+        return True
+    return dumps(packet, sort_keys=True) == dumps(
+        DIRECT_INPUT_IDLE_PACKET,
+        sort_keys=True,
+    )
+
+
+def packet_has_control_input(packet) -> bool:
+    """True when a preview packet presses a button or moves a stick."""
+    if not packet:
+        return False
+    for name in _CONTROL_BUTTONS:
+        if packet.get(name):
+            return True
+    for stick_name in ("L_STICK", "R_STICK"):
+        stick = packet.get(stick_name) or {}
+        if stick.get("PRESSED") or stick.get("X_VALUE") or stick.get("Y_VALUE"):
+            return True
+    return False
+
+
+def macro_commands_to_packet(macro_input):
+    """Converts one macro step into a direct-input packet for preview.
+
+    A wait step, or no step at all, returns None. Stick values use the
+    same -100..100 percentages drawn by the controller preview.
+    """
+    if not macro_input or len(macro_input) < 2:
+        return None
+
+    packet = json_loads(dumps(DIRECT_INPUT_IDLE_PACKET))
+    for button in macro_input[:-1]:
+        if button in _CONTROL_BUTTONS:
+            packet[button] = True
+        elif button == "L_STICK_PRESS":
+            packet["L_STICK"]["PRESSED"] = True
+        elif button == "R_STICK_PRESS":
+            packet["R_STICK"]["PRESSED"] = True
+        elif button.startswith("L_STICK@") or button.startswith("R_STICK@"):
+            stick_name = "L_STICK" if button.startswith("L_") else "R_STICK"
+            values = _macro_stick_percentages(button)
+            if values is None:
+                continue
+            packet[stick_name]["X_VALUE"] = values[0]
+            packet[stick_name]["Y_VALUE"] = values[1]
+    return packet
+
+
+def _macro_stick_percentages(stick_pos):
+    positions = stick_pos.split("@", 1)[1]
+    if len(positions) < 8:
+        return None
+    x_value = int(positions[1:4])
+    if positions[0] == "-":
+        x_value = -x_value
+    y_value = int(positions[5:8])
+    if positions[4] == "-":
+        y_value = -y_value
+    return x_value, y_value
