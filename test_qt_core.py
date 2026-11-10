@@ -105,6 +105,12 @@ class FakeNxbt:
         self.macros.append((controller_index, macro, block, macro_id))
         return macro_id
 
+    def stop_macro(self, controller_index, macro_id, block=False):
+        self.macros.append((controller_index, "STOP", block, macro_id))
+        finished = self._state[controller_index]["finished_macros"]
+        if macro_id not in finished:
+            finished.append(macro_id)
+
     def clear_macros(self, controller_index):
         self.macros.append((controller_index, "CLEAR", False, None))
 
@@ -362,6 +368,28 @@ class ControllerManagerTests(unittest.TestCase):
             [("adapter-0", "AA:BB:CC:DD:EE:FF")],
         )
 
+    def test_stop_macro_interrupts_current_and_clears_queue(self):
+        nx = FakeNxbt()
+        manager = ControllerManager(nx=nx)
+        session = manager.create_session(
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+        )
+        macro_id = manager.run_macro(session.controller_index, "A 1s")
+
+        manager.stop_macro(session.controller_index)
+
+        self.assertIsNone(manager.get_session(session.controller_index).current_macro_id)
+        self.assertEqual(
+            nx.macros[-2:],
+            [
+                (session.controller_index, "STOP", False, macro_id),
+                (session.controller_index, "CLEAR", False, None),
+            ],
+        )
+
 
 @unittest.skipIf(
     QApplication is None or CreateControllerDialog is None,
@@ -510,6 +538,33 @@ class SessionCardTests(unittest.TestCase):
 
         card.keymap_toggle.click()
         self.assertFalse(card.keymap_content.isVisible())
+
+    def test_stop_macro_button_is_enabled_only_while_a_macro_runs(self):
+        session = SessionRecord(
+            controller_index=3,
+            adapter_path="adapter-0",
+            body_color=(10, 20, 30),
+            button_color=(40, 50, 60),
+            reconnect_target=None,
+            state="connected",
+        )
+        card = SessionCard(session)
+        self.addCleanup(card.deleteLater)
+        stopped = []
+        card.stop_macro_requested.connect(stopped.append)
+
+        self.assertFalse(card.stop_macro_button.isEnabled())
+
+        session.current_macro_id = "macro-3"
+        card.update_session(session)
+        self.assertTrue(card.stop_macro_button.isEnabled())
+
+        card.stop_macro_button.click()
+        self.assertEqual(stopped, [3])
+
+        session.current_macro_id = None
+        card.update_session(session)
+        self.assertFalse(card.stop_macro_button.isEnabled())
 
 
 class InputBackendManagerTests(unittest.TestCase):

@@ -23,6 +23,7 @@ from .controller_preview import ControllerPreviewWidget
 class SessionCard(QWidget):
     provider_changed = pyqtSignal(int, object)
     run_macro_requested = pyqtSignal(int, str)
+    stop_macro_requested = pyqtSignal(int)
     clear_macro_requested = pyqtSignal(int)
     remove_requested = pyqtSignal(int)
 
@@ -118,9 +119,13 @@ class SessionCard(QWidget):
         macro_actions.setContentsMargins(0, 0, 0, 0)
         self.run_macro_button = QPushButton("Run Macro", self)
         self.run_macro_button.clicked.connect(self._emit_run_macro_requested)
+        self.stop_macro_button = QPushButton("Stop Macro", self)
+        self.stop_macro_button.setObjectName("stopMacroButton")
+        self.stop_macro_button.clicked.connect(self._emit_stop_macro_requested)
         self.clear_macro_button = QPushButton("Clear Macros", self)
         self.clear_macro_button.clicked.connect(self._emit_clear_macro_requested)
         macro_actions.addWidget(self.run_macro_button)
+        macro_actions.addWidget(self.stop_macro_button)
         macro_actions.addWidget(self.clear_macro_button)
         self.macro_status = QLabel(self)
         self.macro_status.setWordWrap(True)
@@ -156,7 +161,10 @@ class SessionCard(QWidget):
             self.connection_label.setText(f"Reconnect to {session.reconnect_target}")
         self.preview.set_colors(session.body_color, session.button_color)
         self.preview.set_packet(session.last_input_packet)
-        self.run_macro_button.setEnabled(session.state == "connected")
+        connected = session.state == "connected"
+        macro_running = bool(session.current_macro_id)
+        self.run_macro_button.setEnabled(connected)
+        self.stop_macro_button.setEnabled(macro_running)
         if session.errors:
             self.macro_status.setText(session.errors)
         elif session.current_macro_id:
@@ -282,6 +290,9 @@ class SessionCard(QWidget):
     def _emit_run_macro_requested(self) -> None:
         macro_text = self.macro_editor.toPlainText().strip()
         self.run_macro_requested.emit(self.session.controller_index, macro_text)
+
+    def _emit_stop_macro_requested(self) -> None:
+        self.stop_macro_requested.emit(self.session.controller_index)
 
     def _emit_clear_macro_requested(self) -> None:
         self.clear_macro_requested.emit(self.session.controller_index)

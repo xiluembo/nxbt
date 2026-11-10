@@ -140,6 +140,16 @@ class ControllerManager:
         session.current_macro_id = macro_id
         return macro_id
 
+    def stop_macro(self, controller_index: int) -> None:
+        nx = self._require_nx()
+        session = self._sessions.get(controller_index)
+        macro_id = None if session is None else session.current_macro_id
+        if macro_id:
+            nx.stop_macro(controller_index, macro_id, block=False)
+        nx.clear_macros(controller_index)
+        if session is not None:
+            session.current_macro_id = None
+
     def clear_macros(self, controller_index: int) -> None:
         nx = self._require_nx()
         nx.clear_macros(controller_index)

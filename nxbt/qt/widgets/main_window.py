@@ -146,6 +146,14 @@ class MainWindow(QMainWindow):
                 background: #647f96;
                 color: #d9dada;
             }
+            QPushButton#stopMacroButton {
+                background: #c45c5c;
+                color: #f7f7f7;
+            }
+            QPushButton#stopMacroButton:disabled {
+                background: #647f96;
+                color: #d9dada;
+            }
             QGroupBox, #sessionCard, #keymapGroup {
                 background: #2c3544;
                 border: 1px solid #3a4759;
@@ -234,6 +242,7 @@ class MainWindow(QMainWindow):
         card = SessionCard(session, self)
         card.provider_changed.connect(self._assign_provider)
         card.run_macro_requested.connect(self._run_macro)
+        card.stop_macro_requested.connect(self._stop_macro)
         card.clear_macro_requested.connect(self._clear_macros)
         card.remove_requested.connect(self._remove_session)
         self._session_cards[session.controller_index] = card
@@ -331,6 +340,13 @@ class MainWindow(QMainWindow):
             self.controller_manager.run_macro(controller_index, macro_text.upper())
         except Exception as exc:
             QMessageBox.critical(self, "Unable to Run Macro", str(exc))
+        self._refresh_sessions()
+
+    def _stop_macro(self, controller_index: int) -> None:
+        try:
+            self.controller_manager.stop_macro(controller_index)
+        except Exception as exc:
+            QMessageBox.critical(self, "Unable to Stop Macro", str(exc))
         self._refresh_sessions()
 
     def _clear_macros(self, controller_index: int) -> None:
