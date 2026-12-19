@@ -444,9 +444,9 @@ class ControllerServer:
             if self.lock:
                 self.lock.release()
 
+        self.switch_address = itr.getpeername()[0]
+        self.state["last_connection"] = self.switch_address
         self.state["state"] = "connected"
-
-        self.switch_address = itr.getsockname()[0]
 
         return itr, ctrl
 
