@@ -496,6 +496,10 @@ class _BumbleRuntime:
         try:
             self.call(self._async_start())
         except Exception:
+            try:
+                self.call(self._async_stop(), timeout=10)
+            except Exception:
+                pass
             self.loop.call_soon_threadsafe(self.loop.stop)
             self.thread.join(timeout=10)
             self.thread = None
@@ -594,12 +598,13 @@ class _BumbleRuntime:
 
         self.connections.clear()
 
-        if self.transport is not None:
-            await self.transport.close()
+        try:
+            if self.transport is not None:
+                await self.transport.close()
+        finally:
             self.transport = None
-
-        self.device = None
-        self.hid_device = None
+            self.device = None
+            self.hid_device = None
 
     async def _apply_identity(self) -> None:
         if self.device is None:
