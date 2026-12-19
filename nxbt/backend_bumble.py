@@ -7,10 +7,12 @@ import json
 import os
 import queue
 import threading
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from . import diagnostics
 from .backend_base import BaseBackend, BackendUnavailableError
 
 
@@ -451,6 +453,9 @@ class _BumbleRuntime:
         sdp_record_xml: str | None,
     ):
         self.transport_spec = transport_spec
+        self.adapter_id = adapter_id
+        self._tx_metrics = diagnostics.Window()
+        self._intr_scheduled_at = 0.0
         self.alias = alias
         self.class_of_device = class_of_device
         self.discoverable = discoverable
@@ -482,6 +487,7 @@ class _BumbleRuntime:
         self._intr_send_scheduled = False
 
     def _loop_main(self) -> None:
+        diagnostics.bind(None, self.adapter_id)
         asyncio.set_event_loop(self.loop)
         self._startup_done.set()
         self.loop.run_forever()
@@ -547,7 +553,8 @@ class _BumbleRuntime:
         )
 
         try:
-            self.transport = await modules["open_transport"](self.transport_spec)
+            with diagnostics.phase("bumble.open_usb"):
+                self.transport = await modules["open_transport"](self.transport_spec)
         except Exception as exc:
             raise _build_transport_open_error(self.transport_spec, exc) from exc
         self.device = modules["Device"].from_config_with_hci(
@@ -576,7 +583,8 @@ class _BumbleRuntime:
                 self.sdp_record_xml, modules
             )
 
-        await self.device.power_on()
+        with diagnostics.phase("bumble.power_on"):
+            await self.device.power_on()
         self.device.keystore = modules["JsonKeyStore"].from_device(
             self.device, filename=str(self.keystore_path)
         )
@@ -642,25 +650,32 @@ class _BumbleRuntime:
     async def accept(self):
         await self._async_start()
         assert self.device is not None
-        connection = await self.device.accept()
+        with self._intr_send_lock:
+            self._tx_metrics.begin()
+        with diagnostics.phase("bumble.accept_acl"):
+            connection = await self.device.accept()
         session = self._prepare_session(connection)
-        return await session.ready
+        with diagnostics.phase("bumble.await_hid"):
+            return await session.ready
 
     async def reconnect(self, reconnect_address: str):
         await self._async_start()
         assert self.device is not None
         assert self.hid_device is not None
 
-        connection = await asyncio.wait_for(
-            self.device.connect_classic(reconnect_address),
-            timeout=CLASSIC_CONNECT_TIMEOUT,
-        )
+        with self._intr_send_lock:
+            self._tx_metrics.begin()
+        with diagnostics.phase("bumble.connect_acl", peer=diagnostics.peer_token(reconnect_address)):
+            connection = await asyncio.wait_for(
+                self.device.connect_classic(reconnect_address),
+                timeout=CLASSIC_CONNECT_TIMEOUT,
+            )
         if not connection.authenticated:
             try:
-                await asyncio.wait_for(
-                    connection.authenticate(),
-                    timeout=CLASSIC_AUTH_TIMEOUT,
-                )
+                with diagnostics.phase("bumble.authenticate"):
+                    await asyncio.wait_for(
+                        connection.authenticate(), timeout=CLASSIC_AUTH_TIMEOUT,
+                    )
             except Exception as exc:
                 try:
                     await connection.disconnect()
@@ -671,10 +686,10 @@ class _BumbleRuntime:
                 ) from exc
         if not connection.encryption:
             try:
-                await asyncio.wait_for(
-                    connection.encrypt(),
-                    timeout=CLASSIC_ENCRYPT_TIMEOUT,
-                )
+                with diagnostics.phase("bumble.encrypt"):
+                    await asyncio.wait_for(
+                        connection.encrypt(), timeout=CLASSIC_ENCRYPT_TIMEOUT,
+                    )
             except Exception as exc:
                 try:
                     await connection.disconnect()
@@ -684,14 +699,14 @@ class _BumbleRuntime:
                     "Bluetooth link encryption did not complete during reconnect."
                 ) from exc
         session = self._prepare_session(connection)
-        await asyncio.wait_for(
-            self.hid_device.connect_control_channel(),
-            timeout=CLASSIC_L2CAP_TIMEOUT,
-        )
-        await asyncio.wait_for(
-            self.hid_device.connect_interrupt_channel(),
-            timeout=CLASSIC_L2CAP_TIMEOUT,
-        )
+        with diagnostics.phase("bumble.connect_hid_control"):
+            await asyncio.wait_for(
+                self.hid_device.connect_control_channel(), timeout=CLASSIC_L2CAP_TIMEOUT,
+            )
+        with diagnostics.phase("bumble.connect_hid_interrupt"):
+            await asyncio.wait_for(
+                self.hid_device.connect_interrupt_channel(), timeout=CLASSIC_L2CAP_TIMEOUT,
+            )
         if self.hid_device.l2cap_ctrl_channel is not None:
             session.mark_channel_open(self.hid_device.l2cap_ctrl_channel.psm)
         if self.hid_device.l2cap_intr_channel is not None:
@@ -754,6 +769,14 @@ class _BumbleRuntime:
     def _schedule_intr_send(self, data: bytes) -> None:
         is_ack = len(data) > 1 and data[1] == 0x21
         with self._intr_send_lock:
+            now = time.monotonic() if diagnostics.enabled() else 0
+            if self._tx_metrics.active(now):
+                self._tx_metrics.count("reports_scheduled")
+                if not is_ack and self._pending_intr_input is not None:
+                    self._tx_metrics.count("inputs_replaced")
+                if is_ack and len(self._pending_intr_acks) >= 8:
+                    self._tx_metrics.count("acks_dropped")
+                self._tx_metrics.maximum("ack_depth", min(8, len(self._pending_intr_acks) + is_ack))
             if is_ack:
                 if len(self._pending_intr_acks) < 8:
                     self._pending_intr_acks.append(data)
@@ -762,10 +785,16 @@ class _BumbleRuntime:
             if self._intr_send_scheduled:
                 return
             self._intr_send_scheduled = True
+            self._intr_scheduled_at = now
         self.loop.call_soon_threadsafe(self._flush_intr_sends)
 
     def _flush_intr_sends(self) -> None:
         hid = self.hid_device
+        now = time.monotonic() if diagnostics.enabled() else 0
+        if self._tx_metrics.active(now):
+            with self._intr_send_lock:
+                wait_ms = (now - self._intr_scheduled_at) * 1000
+                self._tx_metrics.maximum("dispatch_wait_ms", round(wait_ms, 2))
         if hid is None or hid.l2cap_intr_channel is None:
             with self._intr_send_lock:
                 self._pending_intr_acks.clear()
@@ -783,24 +812,36 @@ class _BumbleRuntime:
                     self._intr_send_scheduled = False
                     return
             hid.send_pdu_on_intr(packet)
+            if self._tx_metrics.active(now):
+                acl = getattr(self.device.host, "acl_packet_queue", None)
+                with self._intr_send_lock:
+                    self._tx_metrics.count("reports_dispatched")
+                    if acl is not None:
+                        self._tx_metrics.maximum("acl_pending", acl.queued - acl.completed)
+                        self._tx_metrics.values.update(acl_queued=acl.queued, acl_completed=acl.completed)
+                    self._tx_metrics.flush(now, "bumble.tx")
 
     def _on_connection(self, connection) -> None:
         peer_address = _address_to_string(connection.peer_address)
+        diagnostics.emit("bumble.acl_open", peer=diagnostics.peer_token(peer_address))
         self.connections[peer_address] = connection
         self.address = _address_to_string(connection.self_address)
 
     def _on_disconnection(self, _reason: int) -> None:
+        diagnostics.emit("bumble.acl_closed", reason=_reason)
         self.connections.clear()
         if self.current_session is not None:
             self.current_session.close()
             self.current_session = None
 
     def _on_l2cap_channel_open(self, channel) -> None:
+        diagnostics.emit("bumble.hid_open", psm=channel.psm)
         if self.current_session is None:
             return
         self.current_session.mark_channel_open(channel.psm)
 
     def _on_l2cap_channel_close(self, channel) -> None:
+        diagnostics.emit("bumble.hid_closed", psm=channel.psm)
         if self.current_session is None:
             return
         if channel.psm == self.hid_control_psm:
@@ -956,6 +997,11 @@ class BumbleControllerAdapter:
                 last_error = exc
 
         raise _build_reconnect_error(reconnect_address, last_error) from last_error
+
+    def mark_diagnostic_connected(self) -> None:
+        if diagnostics.enabled() and self.runtime is not None:
+            with self.runtime._intr_send_lock:
+                self.runtime._tx_metrics.connected()
 
     def set_nonblocking(self, sock) -> None:
         sock.setblocking(False)

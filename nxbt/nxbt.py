@@ -13,6 +13,7 @@ from .controller import ControllerTypes
 from .controller.imu import copy_default_imu_data
 from .controller.rumble import DEFAULT_VIBRATION
 from .controller.server import ControllerServer, run_controller_server
+from . import diagnostics
 from .backend import get_backend, resolve_backend_name
 from .logging import create_logger
 
@@ -201,6 +202,7 @@ class Nxbt:
             self._bluetooth_lock,
             self.backend_name,
             self.execution_mode,
+            diagnostics.configuration(),
         )
         if self.execution_mode == "thread":
             self.controllers = Thread(
@@ -249,7 +251,8 @@ class Nxbt:
 
     @staticmethod
     def _command_manager(
-        task_queue, state, bluetooth_lock, backend_name, execution_mode="process"
+        task_queue, state, bluetooth_lock, backend_name, execution_mode="process",
+        diagnostic_config=(None, None),
     ):
         """Used as the main multiprocessing Process that is launched
         on startup to handle the message passing and instantiation of
@@ -264,6 +267,8 @@ class Nxbt:
         :type state: multiprocessing.Manager().dict
         """
 
+        if execution_mode != "thread":
+            diagnostics.configure(*diagnostic_config)
         cm = _ControllerManager(
             state,
             bluetooth_lock,
@@ -284,6 +289,9 @@ class Nxbt:
 
                 if msg:
                     if msg["command"] == NxbtCommands.CREATE_CONTROLLER:
+                        diagnostics.emit("manager.create_received",
+                                         controller=msg["arguments"]["controller_index"],
+                                         adapter=msg["arguments"]["adapter_path"])
                         cm.create_controller(
                             msg["arguments"]["controller_index"],
                             msg["arguments"]["controller_type"],
@@ -631,6 +639,8 @@ class Nxbt:
         controller_index = None
         try:
             self._controller_lock.acquire()
+            diagnostics.emit("create.queued", controller=self._controller_counter,
+                             adapter=adapter_path, backend=self.backend_name)
             self.task_queue.put(
                 {
                     "command": NxbtCommands.CREATE_CONTROLLER,
@@ -653,9 +663,14 @@ class Nxbt:
             # This needs to be done to prevent race conditions
             # on Bluetooth resources.
             if type(controller_index) == int:
+                previous_state = None
                 while True:
                     if controller_index in self.manager_state.keys():
                         state = self.manager_state[controller_index]
+                        if diagnostics.enabled() and state["state"] != previous_state:
+                            previous_state = state["state"]
+                            diagnostics.emit("create.wait_state", controller=controller_index,
+                                             adapter=adapter_path, state=previous_state)
                         if (
                             state["state"] == "connecting"
                             or state["state"] == "reconnecting"
@@ -884,7 +899,7 @@ class _ControllerManager:
             )
             controller = Thread(
                 target=server.run,
-                args=(reconnect_address,),
+                args=(reconnect_address, index),
                 daemon=True,
             )
             self._servers[index] = server
@@ -901,6 +916,8 @@ class _ControllerManager:
                     colour_buttons,
                     self.backend_name,
                     reconnect_address,
+                    index,
+                    diagnostics.configuration(),
                 ),
             )
             controller.daemon = True

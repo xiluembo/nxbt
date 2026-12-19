@@ -7,6 +7,7 @@ from threading import Thread
 import statistics as stat
 
 from .controller import Controller, ControllerTypes
+from .. import diagnostics
 from ..backend import get_backend
 from .protocol import ControllerProtocol
 from .input import InputParser
@@ -70,6 +71,8 @@ class ControllerServer:
             self.lock = lock
 
         self.reconnect_counter = 0
+        self._tx_metrics = diagnostics.Window()
+        self._last_tick_at = None
 
         # Initializing Bluetooth through the selected backend
         self.backend = get_backend(backend_name)
@@ -104,7 +107,7 @@ class ControllerServer:
         self._last_0x10_at = 0.0
         self._last_0x30_at = 0.0
 
-    def run(self, reconnect_address=None):
+    def run(self, reconnect_address=None, controller_index=None):
         """Runs the mainloop of the controller server.
 
         :param reconnect_address: The Bluetooth MAC address of a
@@ -112,6 +115,10 @@ class ControllerServer:
         :type reconnect_address: string or list, optional
         """
 
+        diagnostics.bind(controller_index, getattr(self.bt, "adapter_path", None))
+        self._tx_metrics.begin()
+        diagnostics.emit("controller.initializing", backend=self.backend.name,
+                         reconnect=bool(reconnect_address))
         self.state["state"] = "initializing"
 
         try:
@@ -119,9 +126,11 @@ class ControllerServer:
             # from initializing at the same time and saturating the DBus,
             # potentially causing a kernel panic.
             if self.lock:
-                self.lock.acquire()
+                with diagnostics.phase("bluetooth.lock_wait"):
+                    self.lock.acquire()
             try:
-                self.controller.setup()
+                with diagnostics.phase("controller.setup"):
+                    self.controller.setup()
 
                 if reconnect_address:
                     try:
@@ -149,6 +158,7 @@ class ControllerServer:
                 },
             )
 
+            self._diagnostic_connected()
             self.state["state"] = "connected"
 
             self.mainloop(itr, ctrl)
@@ -157,7 +167,9 @@ class ControllerServer:
             pass
         except InterruptedError:
             pass
-        except Exception:
+        except Exception as exc:
+            diagnostics.emit("controller.crashed", error=type(exc).__name__,
+                             errno=getattr(exc, "errno", None))
             try:
                 self.state["state"] = "crashed"
                 self.state["errors"] = traceback.format_exc()
@@ -166,6 +178,42 @@ class ControllerServer:
                 self.logger.debug("Error during graceful shutdown:")
                 self.logger.debug(traceback.format_exc())
 
+    def _diagnostic_connected(self):
+        self._tx_metrics.connected()
+        diagnostics.emit("controller.connected")
+        mark_connected = getattr(self.bt, "mark_diagnostic_connected", None)
+        if mark_connected is not None:
+            mark_connected()
+
+    def _send_report(self, itr, msg):
+        if not diagnostics.enabled():
+            itr.sendall(msg)
+            return
+        now = time.monotonic()
+        if not self._tx_metrics.active(now):
+            itr.sendall(msg)
+            return
+        try:
+            itr.sendall(msg)
+            self._tx_metrics.count("reports_submitted")
+            if len(msg) > 1 and msg[1] == 0x30:
+                self._tx_metrics.count("input_reports_submitted")
+        except OSError:
+            self._tx_metrics.count("send_errors")
+            raise
+        finally:
+            self._tx_metrics.maximum("send_ms", round((time.monotonic() - now) * 1000, 2))
+            self._tx_metrics.flush(now, "controller.tx")
+
+    def _record_tick(self):
+        now = time.monotonic()
+        if self._tx_metrics.active(now):
+            self._tx_metrics.count("ticks")
+            if self._last_tick_at is not None:
+                self._tx_metrics.maximum("tick_gap_ms", round((now - self._last_tick_at) * 1000, 2))
+            self._last_tick_at = now
+            self._tx_metrics.flush(now, "controller.tx")
+
     def mainloop(self, itr, ctrl):
         duration_start = time.perf_counter()
         while True:
@@ -173,6 +221,8 @@ class ControllerServer:
                 return
             # Start timing command processing
             timer_start = time.perf_counter()
+            if diagnostics.enabled():
+                self._record_tick()
 
             # Rumble-only (0x10) reports can burst well above 132 Hz.
             # Decode them for the stateful HD rumble decoder, but never
@@ -223,7 +273,7 @@ class ControllerServer:
                     self.tick,
                 )
                 if should_send:
-                    itr.sendall(msg)
+                    self._send_report(itr, msg)
                     self._last_0x30_at = now
                     if self.tick >= 132:
                         self.tick = 0
@@ -334,6 +384,10 @@ class ControllerServer:
             pass
 
     def save_connection(self, error, state=None):
+        diagnostics.emit("controller.link_error", error=type(error).__name__,
+                         errno=getattr(error, "errno", None))
+        self._tx_metrics.begin()
+        self._last_tick_at = None
         while self.reconnect_counter < 2:
             if self._stop_requested:
                 raise InterruptedError()
@@ -349,7 +403,8 @@ class ControllerServer:
                 self.input.reassign_protocol(self.protocol)
                 self._reset_rumble_state()
                 if self.lock:
-                    self.lock.acquire()
+                    with diagnostics.phase("bluetooth.lock_wait"):
+                        self.lock.acquire()
                 try:
                     itr, ctrl = self.reconnect(self.switch_address)
 
@@ -373,7 +428,7 @@ class ControllerServer:
                             self.logger.debug(format_msg_controller(msg))
 
                         try:
-                            itr.sendall(msg)
+                            self._send_report(itr, msg)
                         except BlockingIOError:
                             continue
 
@@ -394,18 +449,24 @@ class ControllerServer:
                         else:
                             time.sleep(1 / 15)
 
+                    diagnostics.emit("controller.handshake_ready", player=self.protocol.player_number,
+                                     vibration=bool(self.protocol.vibration_enabled))
+                    self._diagnostic_connected()
                     self.state["state"] = "connected"
                     return itr, ctrl
                 finally:
                     if self.lock:
                         self.lock.release()
-            except OSError:
+            except OSError as exc:
+                diagnostics.emit("controller.reconnect_failed", attempt=self.reconnect_counter + 1,
+                                 error=type(exc).__name__, errno=exc.errno)
                 self.reconnect_counter += 1
                 self.logger.debug(error)
                 time.sleep(0.5)
 
         # If we can't reconnect, transition to attempting
         # to connect to any Switch.
+        diagnostics.emit("controller.pairing_fallback")
         self.logger.debug("Connecting to any Switch")
         self.reconnect_counter = 0
 
@@ -437,7 +498,8 @@ class ControllerServer:
             )
 
         if self.lock:
-            self.lock.acquire()
+            with diagnostics.phase("bluetooth.lock_wait"):
+                self.lock.acquire()
         try:
             itr, ctrl = self.connect()
         finally:
@@ -446,6 +508,7 @@ class ControllerServer:
 
         self.switch_address = itr.getpeername()[0]
         self.state["last_connection"] = self.switch_address
+        self._diagnostic_connected()
         self.state["state"] = "connected"
 
         return itr, ctrl
@@ -499,11 +562,13 @@ class ControllerServer:
             try:
                 self.state["state"] = "connecting"
 
-                server_transport = self.bt.create_server_transport()
+                with diagnostics.phase("pairing.open_transport"):
+                    server_transport = self.bt.create_server_transport()
                 self._server_transport = server_transport
                 self.protocol.bt_address = self.bt.address
 
-                self.bt.set_discoverable(True)
+                with diagnostics.phase("pairing.discoverable"):
+                    self.bt.set_discoverable(True)
 
                 # WARNING:
                 # A device's class must be set **AFTER** discoverability
@@ -515,7 +580,8 @@ class ControllerServer:
                 crw = Thread(target=self.connection_reset_watchdog)
                 crw.start()
 
-                itr, ctrl = server_transport.accept()
+                with diagnostics.phase("pairing.accept"):
+                    itr, ctrl = server_transport.accept()
                 self._server_transport = None
 
                 self._crw_running = False
@@ -523,7 +589,7 @@ class ControllerServer:
                 # Send an empty input report to the Switch to prompt a reply
                 self.protocol.process_commands(None)
                 msg = self.protocol.get_report()
-                itr.sendall(msg)
+                self._send_report(itr, msg)
 
                 # Setting interrupt connection as non-blocking.
                 # In this case, non-blocking means it throws a "BlockingIOError"
@@ -551,7 +617,7 @@ class ControllerServer:
                         self.logger.debug(format_msg_controller(msg))
 
                     try:
-                        itr.sendall(msg)
+                        self._send_report(itr, msg)
                     except BlockingIOError:
                         continue
 
@@ -572,8 +638,11 @@ class ControllerServer:
                     else:
                         time.sleep(1 / 15)
 
+                diagnostics.emit("controller.handshake_ready", player=self.protocol.player_number,
+                                 vibration=bool(self.protocol.vibration_enabled))
                 break
             except OSError as e:
+                diagnostics.emit("controller.pairing_failed", error=type(e).__name__, errno=e.errno)
                 if self._stop_requested:
                     raise InterruptedError() from e
                 self.logger.debug(e)
@@ -592,13 +661,14 @@ class ControllerServer:
         self.state["state"] = "reconnecting"
         if self._stop_requested:
             raise InterruptedError()
-        itr, ctrl = self.bt.create_reconnect_transport(reconnect_address)
+        with diagnostics.phase("controller.reconnect", attempt=self.reconnect_counter + 1):
+            itr, ctrl = self.bt.create_reconnect_transport(reconnect_address)
         self.protocol.bt_address = self.bt.address
 
         # Send an empty input report to the Switch to prompt a reply
         self.protocol.process_commands(None)
         msg = self.protocol.get_report()
-        itr.sendall(msg)
+        self._send_report(itr, msg)
 
         # Setting interrupt connection as non-blocking
         # In this case, non-blocking means it throws a "BlockingIOError"
@@ -641,7 +711,10 @@ def run_controller_server(
     colour_buttons,
     backend_name,
     reconnect_address,
+    controller_index=None,
+    diagnostic_config=(None, None),
 ):
+    diagnostics.configure(*diagnostic_config)
     server = ControllerServer(
         controller_type,
         adapter_path=adapter_path,
@@ -652,4 +725,4 @@ def run_controller_server(
         colour_buttons=colour_buttons,
         backend_name=backend_name,
     )
-    server.run(reconnect_address)
+    server.run(reconnect_address, controller_index)

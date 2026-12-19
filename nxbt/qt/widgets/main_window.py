@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import time
+
+from ... import diagnostics
+
 from PyQt6.QtCore import QEvent, QTimer, Qt
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
@@ -45,6 +49,8 @@ class MainWindow(QMainWindow):
         self.controller_manager = controller_manager
         self.input_manager = input_manager
         self._session_cards: dict[int, SessionCard] = {}
+        self._input_metrics = {}
+        self._last_input_poll = None
         self._last_packets: dict[int, dict] = {}
         # Rumble runs on its own thread so it never competes with the
         # GUI-thread input dispatch timer.
@@ -207,7 +213,8 @@ class MainWindow(QMainWindow):
         self.provider_timer.start(self.PROVIDER_REFRESH_INTERVAL_MS)
 
     def _open_create_dialog(self) -> None:
-        adapters = self.controller_manager.get_free_adapters(refresh=True)
+        with diagnostics.phase("qt.adapters", gui=True):
+            adapters = self.controller_manager.get_free_adapters(refresh=True)
         if not adapters:
             QMessageBox.information(
                 self,
@@ -216,25 +223,30 @@ class MainWindow(QMainWindow):
             )
             return
 
+        with diagnostics.phase("qt.saved_pairings", gui=True):
+            addresses = self.controller_manager.get_saved_switch_addresses_by_adapter(adapters)
+            metadata = self.controller_manager.get_saved_switch_metadata_by_adapter(adapters)
+
         dialog = CreateControllerDialog(
             adapters=adapters,
-            saved_addresses_by_adapter=(
-                self.controller_manager.get_saved_switch_addresses_by_adapter(adapters)
-            ),
-            saved_metadata_by_adapter=(
-                self.controller_manager.get_saved_switch_metadata_by_adapter(adapters)
-            ),
+            saved_addresses_by_adapter=addresses,
+            saved_metadata_by_adapter=metadata,
             forget_pairing_callback=self.controller_manager.forget_saved_switch,
             parent=self,
         )
         if dialog.exec() == dialog.DialogCode.Accepted:
             try:
-                session = self.controller_manager.create_session(
-                    adapter_path=dialog.selected_adapter(),
-                    body_color=dialog.body_color(),
-                    button_color=dialog.button_color(),
-                    reconnect_target=dialog.reconnect_target(),
-                )
+                with diagnostics.phase("qt.create_session", gui=True, adapter=dialog.selected_adapter()):
+                    session = self.controller_manager.create_session(
+                        adapter_path=dialog.selected_adapter(),
+                        body_color=dialog.body_color(),
+                        button_color=dialog.button_color(),
+                        reconnect_target=dialog.reconnect_target(),
+                    )
+                metrics = self._input_metrics[session.controller_index] = diagnostics.Window()
+                metrics.begin()
+                if session.state == "connected":
+                    metrics.connected()
             except Exception as exc:
                 QMessageBox.critical(
                     self,
@@ -242,9 +254,10 @@ class MainWindow(QMainWindow):
                     str(exc),
                 )
                 return
-            self._ensure_session_card(session)
-            self._refresh_provider_choices()
-            self._refresh_sessions()
+            with diagnostics.phase("qt.create_refresh", gui=True, controller=session.controller_index):
+                self._ensure_session_card(session)
+                self._refresh_provider_choices()
+                self._refresh_sessions()
 
     def _ensure_session_card(self, session) -> SessionCard:
         card = self._session_cards.get(session.controller_index)
@@ -308,6 +321,24 @@ class MainWindow(QMainWindow):
         )
 
     def _dispatch_input_packets(self) -> None:
+        diagnostics.heartbeat()
+        now = time.monotonic()
+        gap = 0 if self._last_input_poll is None else now - self._last_input_poll
+        self._last_input_poll = now
+        for index, metrics in list(self._input_metrics.items()):
+            session = self.controller_manager.get_session(index)
+            if session is None or session.state == "crashed":
+                del self._input_metrics[index]
+                continue
+            if session.state == "connected" and metrics.deadline == float("inf"):
+                metrics.connected()
+            if metrics.active(now):
+                metrics.count("polls")
+                metrics.maximum("poll_gap_ms", round(gap * 1000, 2))
+                metrics.flush(now, "qt.input", controller=index, adapter=session.adapter_path)
+            elif now > metrics.deadline:
+                del self._input_metrics[index]
+
         for controller_index, packet in self.input_manager.poll_packets().items():
             session = self.controller_manager.get_session(controller_index)
             if session is None or session.state == "crashed":
@@ -315,10 +346,17 @@ class MainWindow(QMainWindow):
             previous_packet = self._last_packets.get(controller_index)
             if previous_packet is not None and packets_equal(previous_packet, packet):
                 continue
+            metrics = self._input_metrics.get(controller_index)
+            started = time.monotonic() if metrics is not None and diagnostics.enabled() else None
             try:
                 self.controller_manager.send_input(controller_index, packet)
             except Exception:
+                if started is not None:
+                    metrics.count("publish_errors")
                 continue
+            if started is not None:
+                metrics.count("published")
+                metrics.maximum("publish_ms", round((time.monotonic() - started) * 1000, 2))
             self._last_packets[controller_index] = clone_packet(packet)
             card = self._session_cards.get(controller_index)
             if card is not None:
