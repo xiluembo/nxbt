@@ -28,6 +28,9 @@ TRANSPORT_ENV_VAR = "NXBT_BUMBLE_TRANSPORT"
 KEYSTORE_ENV_VAR = "NXBT_BUMBLE_KEYSTORE"
 FIRMWARE_ENV_VAR = "BUMBLE_RTK_FIRMWARE_DIR"
 _CLOSE_SENTINEL = object()
+# Keep a few ACL packets in flight so 0x30 input cannot pile up behind a
+# slow Switch/controller drain right after pairing or reconnect.
+_ACL_INPUT_PENDING_LIMIT = 4
 
 
 class _ReconnectAuthenticationError(RuntimeError):
@@ -485,6 +488,7 @@ class _BumbleRuntime:
         self._pending_intr_input: bytes | None = None
         self._pending_intr_acks: list[bytes] = []
         self._intr_send_scheduled = False
+        self._acl_flow_queue = None
 
     def _loop_main(self) -> None:
         diagnostics.bind(None, self.adapter_id)
@@ -585,6 +589,7 @@ class _BumbleRuntime:
 
         with diagnostics.phase("bumble.power_on"):
             await self.device.power_on()
+        self._watch_acl_flow()
         self.device.keystore = modules["JsonKeyStore"].from_device(
             self.device, filename=str(self.keystore_path)
         )
@@ -610,6 +615,11 @@ class _BumbleRuntime:
             if self.transport is not None:
                 await self.transport.close()
         finally:
+            self._unwatch_acl_flow()
+            with self._intr_send_lock:
+                self._pending_intr_acks.clear()
+                self._pending_intr_input = None
+                self._intr_send_scheduled = False
             self.transport = None
             self.device = None
             self.hid_device = None
@@ -788,6 +798,57 @@ class _BumbleRuntime:
             self._intr_scheduled_at = now
         self.loop.call_soon_threadsafe(self._flush_intr_sends)
 
+    def _acl_queue(self):
+        device = self.device
+        host = getattr(device, "host", None) if device is not None else None
+        return getattr(host, "acl_packet_queue", None) if host is not None else None
+
+    def _acl_pending(self) -> int:
+        acl = self._acl_queue()
+        if acl is None:
+            return 0
+        pending = getattr(acl, "pending", None)
+        if isinstance(pending, int):
+            return pending
+        return acl.queued - acl.completed
+
+    def _watch_acl_flow(self) -> None:
+        acl = self._acl_queue()
+        if acl is None or acl is self._acl_flow_queue:
+            return
+        self._unwatch_acl_flow()
+        acl.on("flow", self._on_acl_flow)
+        self._acl_flow_queue = acl
+
+    def _unwatch_acl_flow(self) -> None:
+        acl = self._acl_flow_queue
+        self._acl_flow_queue = None
+        if acl is None:
+            return
+        try:
+            acl.remove_listener("flow", self._on_acl_flow)
+        except Exception:
+            pass
+
+    def _on_acl_flow(self) -> None:
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._resume_intr_sends)
+        except RuntimeError:
+            pass
+
+    def _resume_intr_sends(self) -> None:
+        with self._intr_send_lock:
+            if self._pending_intr_input is None and not self._pending_intr_acks:
+                return
+            if self._intr_send_scheduled:
+                return
+            self._intr_send_scheduled = True
+            self._intr_scheduled_at = time.monotonic() if diagnostics.enabled() else 0
+        self._flush_intr_sends()
+
     def _flush_intr_sends(self) -> None:
         hid = self.hid_device
         now = time.monotonic() if diagnostics.enabled() else 0
@@ -801,11 +862,29 @@ class _BumbleRuntime:
                 self._pending_intr_input = None
                 self._intr_send_scheduled = False
             return
+        self._watch_acl_flow()
         while True:
             with self._intr_send_lock:
                 if self._pending_intr_acks:
                     packet = self._pending_intr_acks.pop(0)
                 elif self._pending_intr_input is not None:
+                    pending = self._acl_pending()
+                    if pending >= _ACL_INPUT_PENDING_LIMIT:
+                        # Hold the latest 0x30 until HCI completes packets.
+                        # 0x21 ACKs still go out so the Switch handshake
+                        # is not blocked behind input backpressure.
+                        self._intr_send_scheduled = False
+                        if self._tx_metrics.active(now):
+                            self._tx_metrics.count("inputs_deferred")
+                            self._tx_metrics.maximum("acl_pending", pending)
+                            acl = self._acl_queue()
+                            if acl is not None:
+                                self._tx_metrics.values.update(
+                                    acl_queued=acl.queued,
+                                    acl_completed=acl.completed,
+                                )
+                            self._tx_metrics.flush(now, "bumble.tx")
+                        return
                     packet = self._pending_intr_input
                     self._pending_intr_input = None
                 else:
@@ -813,11 +892,11 @@ class _BumbleRuntime:
                     return
             hid.send_pdu_on_intr(packet)
             if self._tx_metrics.active(now):
-                acl = getattr(self.device.host, "acl_packet_queue", None)
+                acl = self._acl_queue()
                 with self._intr_send_lock:
                     self._tx_metrics.count("reports_dispatched")
                     if acl is not None:
-                        self._tx_metrics.maximum("acl_pending", acl.queued - acl.completed)
+                        self._tx_metrics.maximum("acl_pending", self._acl_pending())
                         self._tx_metrics.values.update(acl_queued=acl.queued, acl_completed=acl.completed)
                     self._tx_metrics.flush(now, "bumble.tx")
 

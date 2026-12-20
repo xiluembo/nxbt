@@ -135,6 +135,11 @@ class ControllerServer:
                 if reconnect_address:
                     try:
                         itr, ctrl = self.reconnect(reconnect_address)
+                        # Reconnect used to jump straight into the 132 Hz
+                        # mainloop. The Switch still answers slowly after
+                        # the link comes back, so wait on the same 15 Hz
+                        # handshake used after pairing.
+                        self._await_switch_ready(itr)
                     except OSError:
                         if isinstance(reconnect_address, str):
                             raise
@@ -407,50 +412,7 @@ class ControllerServer:
                         self.lock.acquire()
                 try:
                     itr, ctrl = self.reconnect(self.switch_address)
-
-                    received_first_message = False
-                    while True:
-                        # Attempt to get output from Switch
-                        try:
-                            reply = itr.recv(50)
-                            if self.logger_level <= logging.DEBUG and len(reply) > 40:
-                                self.logger.debug(format_msg_switch(reply))
-                        except BlockingIOError:
-                            reply = None
-
-                        if reply:
-                            received_first_message = True
-
-                        self.protocol.process_commands(reply)
-                        msg = self.protocol.get_report()
-
-                        if self.logger_level <= logging.DEBUG and reply:
-                            self.logger.debug(format_msg_controller(msg))
-
-                        try:
-                            self._send_report(itr, msg)
-                        except BlockingIOError:
-                            continue
-
-                        # Exit pairing loop when player lights have been set and
-                        # vibration has been enabled
-                        if (
-                            reply
-                            and len(reply) > 45
-                            and self.protocol.vibration_enabled
-                            and self.protocol.player_number
-                        ):
-                            break
-
-                        # Switch responds to packets slower during pairing
-                        # Pairing cycle responds optimally on a 15Hz loop
-                        if not received_first_message:
-                            time.sleep(1)
-                        else:
-                            time.sleep(1 / 15)
-
-                    diagnostics.emit("controller.handshake_ready", player=self.protocol.player_number,
-                                     vibration=bool(self.protocol.vibration_enabled))
+                    self._await_switch_ready(itr)
                     self._diagnostic_connected()
                     self.state["state"] = "connected"
                     return itr, ctrl
@@ -596,50 +558,7 @@ class ControllerServer:
                 # for sending and receiving, instead of blocking.
                 self.bt.set_nonblocking(itr)
 
-                # Mainloop
-                received_first_message = False
-                while True:
-                    # Attempt to get output from Switch
-                    try:
-                        reply = itr.recv(50)
-                        if self.logger_level <= logging.DEBUG and len(reply) > 40:
-                            self.logger.debug(format_msg_switch(reply))
-                    except BlockingIOError:
-                        reply = None
-
-                    if reply:
-                        received_first_message = True
-
-                    self.protocol.process_commands(reply)
-                    msg = self.protocol.get_report()
-
-                    if self.logger_level <= logging.DEBUG and reply:
-                        self.logger.debug(format_msg_controller(msg))
-
-                    try:
-                        self._send_report(itr, msg)
-                    except BlockingIOError:
-                        continue
-
-                    # Exit pairing loop when player lights have been set and
-                    # vibration has been enabled
-                    if (
-                        reply
-                        and len(reply) > 45
-                        and self.protocol.vibration_enabled
-                        and self.protocol.player_number
-                    ):
-                        break
-
-                    # Switch responds to packets slower during pairing
-                    # Pairing cycle responds optimally on a 15Hz loop
-                    if not received_first_message:
-                        time.sleep(1)
-                    else:
-                        time.sleep(1 / 15)
-
-                diagnostics.emit("controller.handshake_ready", player=self.protocol.player_number,
-                                 vibration=bool(self.protocol.vibration_enabled))
+                self._await_switch_ready(itr)
                 break
             except OSError as e:
                 diagnostics.emit("controller.pairing_failed", error=type(e).__name__, errno=e.errno)
@@ -650,6 +569,57 @@ class ControllerServer:
         self.input.exited_grip_order_menu = False
 
         return itr, ctrl
+
+    def _await_switch_ready(self, itr):
+        """Exchange reports at 15 Hz until the Switch sets player and vibration."""
+
+        received_first_message = False
+        while True:
+            if self._stop_requested:
+                raise InterruptedError()
+            try:
+                reply = itr.recv(50)
+                if self.logger_level <= logging.DEBUG and len(reply) > 40:
+                    self.logger.debug(format_msg_switch(reply))
+            except BlockingIOError:
+                reply = None
+
+            if reply:
+                received_first_message = True
+
+            self.protocol.process_commands(reply)
+            msg = self.protocol.get_report()
+
+            if self.logger_level <= logging.DEBUG and reply:
+                self.logger.debug(format_msg_controller(msg))
+
+            try:
+                self._send_report(itr, msg)
+            except BlockingIOError:
+                continue
+
+            # Exit pairing loop when player lights have been set and
+            # vibration has been enabled
+            if (
+                reply
+                and len(reply) > 45
+                and self.protocol.vibration_enabled
+                and self.protocol.player_number
+            ):
+                break
+
+            # Switch responds to packets slower during pairing
+            # Pairing cycle responds optimally on a 15Hz loop
+            if not received_first_message:
+                time.sleep(1)
+            else:
+                time.sleep(1 / 15)
+
+        diagnostics.emit(
+            "controller.handshake_ready",
+            player=self.protocol.player_number,
+            vibration=bool(self.protocol.vibration_enabled),
+        )
 
     def reconnect(self, reconnect_address):
         """Attempts to reconnect with a Switch at the given address.
